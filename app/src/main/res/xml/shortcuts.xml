@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="launch_official"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_official"
+        android:shortcutShortLabel="@string/shortcut_official_short"
+        android:shortcutLongLabel="@string/shortcut_official_long">
+        <intent
+            android:action="me.naptila.arkswitch.ACTION_LAUNCH_SERVER"
+            android:targetPackage="me.naptila.arkswitch"
+            android:targetClass="me.naptila.arkswitch.ShortcutLaunchActivity">
+            <extra android:name="server" android:value="official" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="launch_bilibili"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_bilibili"
+        android:shortcutShortLabel="@string/shortcut_bilibili_short"
+        android:shortcutLongLabel="@string/shortcut_bilibili_long">
+        <intent
+            android:action="me.naptila.arkswitch.ACTION_LAUNCH_SERVER"
+            android:targetPackage="me.naptila.arkswitch"
+            android:targetClass="me.naptila.arkswitch.ShortcutLaunchActivity">
+            <extra android:name="server" android:value="bilibili" />
+        </intent>
+    </shortcut>
+</shortcuts>

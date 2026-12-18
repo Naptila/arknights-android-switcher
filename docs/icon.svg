@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 1254 1254">
+  <title>方舟双服助手</title>
+  <defs>
+    <clipPath id="squircle">
+      <rect x="0" y="0" width="1254" height="1254" rx="278" ry="278"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#squircle)">
+    <path id="background" fill="#0a1422" d="M0 0H1254V1254H0Z"/>
+    <g id="official">
+      <path fill="#fff" d="M251 741V482L461 273H829V180L1004 353 829 524V427H507Z"/>
+      <path fill="#c5c4cc" d="M251 741V574L507 427Z"/>
+    </g>
+    <g id="bilibili">
+      <path fill="#fc5886" d="M1004 515V774L798 980H426V1074L251 903 426 731V828H746Z"/>
+      <path fill="#d4406c" d="M746 828L1004 701V774L863 915Z"/>
+    </g>
+    <g id="crystal">
+      <path fill="#1edbec" d="M627 467L736 627 627 787 518 627Z"/>
+      <path fill="#5afaff" d="M627 467L619 639 546 668 518 627Z"/>
+      <path fill="#08afbd" d="M619 639L717 599 736 627 627 787Z"/>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">方舟双服助手</string>
+    <string name="shortcut_official_short">方舟官服</string>
+    <string name="shortcut_official_long">方舟官服</string>
+    <string name="shortcut_bilibili_short">方舟B服</string>
+    <string name="shortcut_bilibili_long">方舟B服</string>
+</resources>
