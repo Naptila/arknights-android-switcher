@@ -23,6 +23,7 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
         private const val MODE_DIR_ALL_RWX = 0x5FF // 2777
         private const val MASK_OTHER_RW = 0x0006   // 0006
         private const val MASK_OTHER_RWX = 0x0007  // 0007
+        private const val MASK_GROUP_WRITE = 0x0010 // 0020
         private const val MASK_PERMS = 0x0FFF      // 7777
         private const val FULL_PERSISTENT_LIST_MIN_BYTES = 100_000L // ~2.8MB when full, ~1KB when empty
         private const val FULL_SUBDIR_MIN_COUNT = 8
@@ -164,13 +165,15 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
                 File(dstPkgDir, "cache").mkdirs()
             }
 
-            // 4. Incremental permission normalization for hot-update sync (Bundles + il2cpp + metadata)
+            // 4. Incremental permission normalization for hot-update sync (all files/* + cache/*)
             val normStats = NormalizeStats()
             normalizeSharedData(srcPkgDir, normStats, callback)
             // Best-effort normalize placeholder's il2cpp and clear tiny stale placeholder metadata so neither side throws EACCES if opened while inactive
             runCatching { ensureSharedCopyableDir(File(dstPkgDir, "files/il2cpp"), normStats) }
             runCatching { deleteRecursivelyForce(File(dstPkgDir, "files/HGGameUpdate")) }
             runCatching { deleteRecursivelyForce(File(dstPkgDir, "files/Cookies")) }
+            runCatching { deleteRecursivelyForce(File(dstPkgDir, "files/BattleLog")) }
+            runCatching { deleteRecursivelyForce(File(dstPkgDir, "files/res_cache")) }
             runCatching { File(dstPkgDir, "files/Library").delete() }
 
             // 5. Atomic 3-way O(1) top-level swap at /storage/emulated/0/Android/data/
@@ -197,10 +200,14 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
             }
 
             val elapsed = System.currentTimeMillis() - startTime
-            val syncNote = if (normStats.filesFixed > 0 || normStats.dirsFixed > 0) {
-                "（已同步 ${normStats.filesFixed} 个增量文件权限）"
-            } else {
-                ""
+            val syncNote = when {
+                normStats.filesFixed > 0 && normStats.dirsFixed > 0 ->
+                    "（已同步 ${normStats.filesFixed} 个文件、${normStats.dirsFixed} 个目录权限）"
+                normStats.filesFixed > 0 ->
+                    "（已同步 ${normStats.filesFixed} 个增量文件权限）"
+                normStats.dirsFixed > 0 ->
+                    "（已同步 ${normStats.dirsFixed} 个目录权限）"
+                else -> ""
             }
             return resultJson(
                 ok = true,
@@ -384,31 +391,22 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
         callback: IProgressCallback?,
     ) {
         val filesDir = File(pkgDir, "files")
-        val bundlesDir = File(filesDir, "Bundles")
+        val cacheDir = File(pkgDir, "cache")
 
-        // Ensure il2cpp is shell-owned 2777/0666 so both Official & Bilibili share it directly
-        runCatching { ensureSharedCopyableDir(File(filesDir, "il2cpp"), stats) }
-
-        // Step A: Scan Bundles children for anything missing o+rw / o+rwx
-        report(callback, "正在扫描新增热更文件...", 0, 0)
+        // Step A: Scan all children under files/ and cache/ (excluding UnityShaderCache) for anything missing o+rw / o+rwx
+        report(callback, "正在扫描新增热更与运行目录...", 0, 0)
         val dirsNeedingFix = ArrayList<File>()
         val filesNeedingFix = ArrayList<File>()
+        val copyableSpecialDirs = ArrayList<File>()
 
-        if (bundlesDir.isDirectory) {
-            collectNeedingNormalize(bundlesDir, includeRoot = false, dirsNeedingFix, filesNeedingFix)
-        }
+        collectTopLevelSharedRoot(filesDir, skipPrefixes = emptySet(), dirsNeedingFix, filesNeedingFix, copyableSpecialDirs)
+        // Never touch cache/UnityShaderCache* (drwxr-s--- / mixed projid on F2FS; Unity handles shader cache natively)
+        collectTopLevelSharedRoot(cacheDir, skipPrefixes = setOf("UnityShaderCache"), dirsNeedingFix, filesNeedingFix, copyableSpecialDirs)
 
-        // Also include tiny shared metadata dirs/files
-        val extraDirs = listOf("HGGameUpdate", "Cookies", "HGDownload", "HTTPCache", "Download")
-        for (name in extraDirs) {
-            val d = File(filesDir, name)
-            if (d.isDirectory) {
-                collectNeedingNormalize(d, includeRoot = false, dirsNeedingFix, filesNeedingFix)
-            }
-        }
-        val libFile = File(filesDir, "Library")
-        if (libFile.isFile && needsFileNormalize(libFile)) {
-            filesNeedingFix.add(libFile)
+        // Handle drwxr-s--- (non-group-writable) native dirs such as il2cpp first
+        for (specialDir in copyableSpecialDirs) {
+            runCatching { ensureSharedCopyableDir(specialDir, stats) }
+                .onFailure { Log.w("ArkSwitch", "ensureSharedCopyableDir failed for ${specialDir.path}", it) }
         }
 
         val totalWork = dirsNeedingFix.size + filesNeedingFix.size
@@ -424,7 +422,7 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
             if (done == 1 || done % 20 == 0 || done == totalWork) {
                 report(callback, "正在同步目录权限 ($done/$totalWork)...", done, totalWork)
             }
-            if (fixDirectoryPermission(dir)) {
+            if (fixDirectoryPermission(dir, stats)) {
                 stats.dirsFixed++
             }
         }
@@ -447,6 +445,59 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
         }
     }
 
+    private fun collectTopLevelSharedRoot(
+        rootDir: File,
+        skipPrefixes: Set<String>,
+        dirsOut: MutableList<File>,
+        filesOut: MutableList<File>,
+        copyableSpecialDirsOut: MutableList<File>,
+    ) {
+        if (!rootDir.isDirectory) return
+        // Best-effort chmod root itself if shell-owned; never delete/recreate system-managed files/ or cache/ roots
+        runCatching {
+            val st = Os.lstat(rootDir.path)
+            if ((st.st_mode and MASK_OTHER_RWX) != MASK_OTHER_RWX) {
+                Os.chmod(rootDir.path, (st.st_mode and MASK_PERMS) or MASK_OTHER_RWX)
+            }
+        }
+        val children = rootDir.listFiles() ?: return
+        // First pass: self-heal any temp dir left by an interrupted previous run before scanning
+        for (child in children) {
+            val name = child.name
+            if (name.endsWith(".__ak_dir_tmp") || name.endsWith(".__ak_shared")) {
+                recoverInterruptedDirTemp(child)
+            }
+        }
+        val refreshedChildren = rootDir.listFiles() ?: return
+        for (child in refreshedChildren) {
+            val name = child.name
+            if (name.startsWith(".") || skipPrefixes.any { name.startsWith(it) }) continue
+            if (name.endsWith(".__ak_tmp")) {
+                if (child.isFile) runCatching { child.delete() }
+                continue
+            }
+            if (name.endsWith(".__ak_dir_tmp") || name.endsWith(".__ak_shared")) {
+                continue
+            }
+            if (child.isDirectory) {
+                val isSpecialNonWritable = (name == "il2cpp") ||
+                    (name != "Bundles" && needsDirNormalize(child) && !isGroupWritable(child))
+                if (isSpecialNonWritable) {
+                    copyableSpecialDirsOut.add(child)
+                } else {
+                    // Android already auto-chowns direct children of files/ and cache/ on launch (and on F2FS
+                    // their children may carry a different projid after swaps). Never rebuild files/Bundles root
+                    // itself; for other direct children, try includeRoot only if not Bundles, with EXDEV rollback.
+                    collectNeedingNormalize(child, includeRoot = (name != "Bundles"), dirsOut, filesOut)
+                }
+            } else if (child.isFile) {
+                if (needsFileNormalize(child)) {
+                    filesOut.add(child)
+                }
+            }
+        }
+    }
+
     private fun collectNeedingNormalize(
         dir: File,
         includeRoot: Boolean,
@@ -456,11 +507,26 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
         if (includeRoot && needsDirNormalize(dir)) {
             dirsOut.add(dir)
         }
-        val children = dir.listFiles() ?: return
+        val initialChildren = dir.listFiles() ?: return
+        // First pass: self-heal any temp dir left by an interrupted previous run
+        var hadTempDir = false
+        for (child in initialChildren) {
+            val name = child.name
+            if (name.endsWith(".__ak_dir_tmp") || name.endsWith(".__ak_shared")) {
+                hadTempDir = true
+                recoverInterruptedDirTemp(child)
+            }
+        }
+        val children = if (hadTempDir) (dir.listFiles() ?: return) else initialChildren
         for (child in children) {
-            // Skip stale temp files if any
-            if (child.name.endsWith(".__ak_tmp") || child.name.endsWith(".__ak_dir_tmp")) {
-                runCatching { deleteRecursivelyForce(child) }
+            val name = child.name
+            // Skip hidden backup dirs (e.g. .il2cpp_orig_*)
+            if (name.startsWith(".")) continue
+            if (name.endsWith(".__ak_tmp")) {
+                if (child.isFile) runCatching { child.delete() }
+                continue
+            }
+            if (name.endsWith(".__ak_dir_tmp") || name.endsWith(".__ak_shared")) {
                 continue
             }
             if (child.isDirectory) {
@@ -476,9 +542,59 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
         }
     }
 
+    private fun recoverInterruptedDirTemp(tmpDir: File) {
+        if (!tmpDir.isDirectory) return
+        val parent = tmpDir.parentFile ?: return
+        val name = tmpDir.name
+        val isDirTmp = name.endsWith(".__ak_dir_tmp")
+        val isSharedTmp = name.endsWith(".__ak_shared")
+        if (!isDirTmp && !isSharedTmp) return
+
+        val origName = if (isDirTmp) {
+            name.removeSuffix(".__ak_dir_tmp")
+        } else {
+            name.removeSuffix(".__ak_shared")
+        }
+        if (origName.isEmpty()) return
+        val origDir = File(parent, origName)
+
+        if (isSharedTmp) {
+            // .__ak_shared is a clone; if origDir exists, safe to remove incomplete clone, else promote it
+            if (!origDir.exists()) {
+                runCatching { Os.rename(tmpDir.path, origDir.path) }
+            } else {
+                runCatching { deleteRecursivelyForce(tmpDir) }
+            }
+            return
+        }
+
+        // .__ak_dir_tmp holds moved children from origDir; NEVER delete non-empty .__ak_dir_tmp!
+        if (!origDir.exists()) {
+            runCatching { Os.rename(tmpDir.path, origDir.path) }
+            return
+        }
+        if (origDir.isDirectory) {
+            val stranded = tmpDir.listFiles() ?: emptyArray()
+            for (item in stranded) {
+                val dst = File(origDir, item.name)
+                if (!dst.exists()) {
+                    runCatching { Os.rename(item.path, dst.path) }
+                }
+            }
+            if (tmpDir.listFiles()?.isEmpty() == true) {
+                runCatching { tmpDir.delete() }
+            }
+        }
+    }
+
     private fun needsDirNormalize(dir: File): Boolean {
         val st = runCatching { Os.lstat(dir.path) }.getOrNull() ?: return false
         return (st.st_mode and MASK_OTHER_RWX) != MASK_OTHER_RWX
+    }
+
+    private fun isGroupWritable(dir: File): Boolean {
+        val st = runCatching { Os.lstat(dir.path) }.getOrNull() ?: return true
+        return (st.st_mode and MASK_GROUP_WRITE) != 0
     }
 
     private fun needsFileNormalize(file: File): Boolean {
@@ -486,7 +602,7 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
         return (st.st_mode and MASK_OTHER_RW) != MASK_OTHER_RW
     }
 
-    private fun fixDirectoryPermission(dir: File): Boolean {
+    private fun fixDirectoryPermission(dir: File, stats: NormalizeStats): Boolean {
         if (!dir.isDirectory) return false
         val st = runCatching { Os.lstat(dir.path) }.getOrNull() ?: return false
         if ((st.st_mode and MASK_OTHER_RWX) == MASK_OTHER_RWX) return false
@@ -499,25 +615,80 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
         }.getOrDefault(false)
         if (chmodOk) return true
 
-        // App-owned directory: recreate as shell-owned 2777 and O(1) move children inside same package
+        // App-owned directory missing group-write (drwxr-s---): cannot unlink children in place; clone small dir safely
+        if ((st.st_mode and MASK_GROUP_WRITE) == 0) {
+            if (dir.name == "Bundles") {
+                Log.w("ArkSwitch", "Skip cloning large Bundles root missing group-write")
+                return false
+            }
+            return runCatching {
+                ensureSharedCopyableDir(dir, stats)
+                true
+            }.getOrElse {
+                Log.w("ArkSwitch", "Fallback ensureSharedCopyableDir failed for ${dir.path}", it)
+                false
+            }
+        }
+
+        // App-owned group-writable directory: recreate as shell-owned 2777 and O(1) move children inside same package
         val parent = dir.parentFile ?: return false
         val tmpDir = File(parent, "${dir.name}.__ak_dir_tmp")
         if (tmpDir.exists()) {
+            if (tmpDir.isDirectory && (tmpDir.listFiles()?.isNotEmpty() == true)) {
+                Log.w("ArkSwitch", "Refusing to overwrite non-empty temp dir ${tmpDir.path}")
+                return false
+            }
             deleteRecursivelyForce(tmpDir)
         }
         if (!tmpDir.mkdir()) return false
         Os.chmod(tmpDir.path, MODE_DIR_ALL_RWX)
 
         val children = dir.listFiles() ?: emptyArray()
-        for (child in children) {
-            Os.rename(child.path, File(tmpDir, child.name).path)
+        val movedNames = ArrayList<String>(children.size)
+        try {
+            for (child in children) {
+                Os.rename(child.path, File(tmpDir, child.name).path)
+                movedNames.add(child.name)
+            }
+        } catch (t: Throwable) {
+            // Transactional rollback: restore every moved child back into dir before handling error
+            for (name in movedNames) {
+                runCatching { Os.rename(File(tmpDir, name).path, File(dir, name).path) }
+            }
+            if (tmpDir.listFiles()?.isEmpty() == true) {
+                runCatching { tmpDir.delete() }
+            }
+            // On F2FS with FS_XFLAG_PROJINHERIT, renaming children across differing projids throws EXDEV.
+            // Direct children of files/ and cache/ are already auto-chowned by Android on launch; for deeper
+            // small dirs, fall back to cloning safely instead of aborting the switch.
+            val isExdev = (t is android.system.ErrnoException && t.errno == android.system.OsConstants.EXDEV)
+            if (isExdev) {
+                val parentName = dir.parentFile?.name
+                if (parentName == "files" || parentName == "cache") {
+                    Log.w("ArkSwitch", "Top-level dir rebuild skipped on EXDEV after rollback for ${dir.path}")
+                    return false
+                }
+                if (dir.name != "Bundles") {
+                    Log.w("ArkSwitch", "Falling back to copy-swap on EXDEV for ${dir.path}")
+                    return runCatching {
+                        ensureSharedCopyableDir(dir, stats)
+                        true
+                    }.getOrElse {
+                        Log.w("ArkSwitch", "Copy-swap fallback failed for ${dir.path}", it)
+                        false
+                    }
+                }
+            }
+            throw t
         }
         if (!dir.delete()) {
-            // Roll back children if deletion failed
-            tmpDir.listFiles()?.forEach { c ->
-                runCatching { Os.rename(c.path, File(dir, c.name).path) }
+            // Roll back children if original dir could not be removed
+            for (name in movedNames) {
+                runCatching { Os.rename(File(tmpDir, name).path, File(dir, name).path) }
             }
-            tmpDir.delete()
+            if (tmpDir.listFiles()?.isEmpty() == true) {
+                runCatching { tmpDir.delete() }
+            }
             return false
         }
         Os.rename(tmpDir.path, dir.path)
@@ -537,19 +708,26 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
         }.getOrDefault(false)
         if (chmodOk) return true
 
-        // App-owned file: copy to shell-owned temp file, chmod 0666, atomic rename over original
+        // App-owned file: copy to shell-owned temp file, verify byte count, chmod 0666, atomic rename over original
         val parent = file.parentFile ?: return false
         val tmpFile = File(parent, "${file.name}.__ak_tmp")
         val origMtime = file.lastModified()
+        val expectedSize = file.length()
         try {
+            var copiedBytes = 0L
             FileInputStream(file).use { input ->
                 FileOutputStream(tmpFile).use { output ->
                     while (true) {
                         val read = input.read(buffer)
                         if (read <= 0) break
                         output.write(buffer, 0, read)
+                        copiedBytes += read
                     }
+                    output.flush()
                 }
+            }
+            if (copiedBytes != expectedSize || tmpFile.length() != expectedSize) {
+                throw java.io.IOException("Copy size mismatch for ${file.name}: expected=$expectedSize copied=$copiedBytes")
             }
             Os.chmod(tmpFile.path, MODE_FILE_ALL_RW)
             if (origMtime > 0L) {
@@ -603,7 +781,12 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
         val sharedTmp = File(parent, "${dir.name}.__ak_shared")
         deleteRecursivelyForce(sharedTmp)
         val buffer = ByteArray(256 * 1024)
-        copyDirWithWorldPerms(dir, sharedTmp, buffer)
+        try {
+            copyDirWithWorldPerms(dir, sharedTmp, buffer)
+        } catch (t: Throwable) {
+            runCatching { deleteRecursivelyForce(sharedTmp) }
+            throw t
+        }
 
         val oldAside = File(parent, ".${dir.name}_orig_${System.currentTimeMillis()}")
         runCatching {
