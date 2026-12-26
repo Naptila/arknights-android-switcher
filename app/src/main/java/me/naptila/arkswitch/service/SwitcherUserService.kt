@@ -24,7 +24,9 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
         private const val MASK_OTHER_RW = 0x0006   // 0006
         private const val MASK_OTHER_RWX = 0x0007  // 0007
         private const val MASK_GROUP_WRITE = 0x0010 // 0020
+        private const val MASK_STICKY = 0x0200      // 1000
         private const val MASK_PERMS = 0x0FFF      // 7777
+        private const val MAX_COPY_FALLBACK_BYTES = 256L * 1024L * 1024L // 256 MB safety cap for copy-swap
         private const val FULL_PERSISTENT_LIST_MIN_BYTES = 100_000L // ~2.8MB when full, ~1KB when empty
         private const val FULL_SUBDIR_MIN_COUNT = 8
         private const val FULL_BUNDLES_MIN_BYTES = 1_000_000_000L // 1 GB
@@ -166,6 +168,8 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
             }
 
             // 4. Incremental permission normalization for hot-update sync (all files/* + cache/*)
+            // Clear transient updater state on source side so target client starts hot-update with its own clean staging dir
+            runCatching { clearSmallTransientDir(File(srcPkgDir, "files/HGGameUpdate")) }
             val normStats = NormalizeStats()
             normalizeSharedData(srcPkgDir, normStats, callback)
             // Best-effort normalize placeholder's il2cpp and clear tiny stale placeholder metadata so neither side throws EACCES if opened while inactive
@@ -471,7 +475,7 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
         val refreshedChildren = rootDir.listFiles() ?: return
         for (child in refreshedChildren) {
             val name = child.name
-            if (name.startsWith(".") || skipPrefixes.any { name.startsWith(it) }) continue
+            if (isInternalBackupName(name) || skipPrefixes.any { name.startsWith(it) }) continue
             if (name.endsWith(".__ak_tmp")) {
                 if (child.isFile) runCatching { child.delete() }
                 continue
@@ -485,10 +489,9 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
                 if (isSpecialNonWritable) {
                     copyableSpecialDirsOut.add(child)
                 } else {
-                    // Android already auto-chowns direct children of files/ and cache/ on launch (and on F2FS
-                    // their children may carry a different projid after swaps). Never rebuild files/Bundles root
-                    // itself; for other direct children, try includeRoot only if not Bundles, with EXDEV rollback.
-                    collectNeedingNormalize(child, includeRoot = (name != "Bundles"), dirsOut, filesOut)
+                    // Always attempt normalizing Bundles root too (O(1) chmod or O(1) child rename when projid matches;
+                    // safely rolls back and skips without copying 18 GB if F2FS projid currently differs).
+                    collectNeedingNormalize(child, includeRoot = true, dirsOut, filesOut)
                 }
             } else if (child.isFile) {
                 if (needsFileNormalize(child)) {
@@ -520,8 +523,7 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
         val children = if (hadTempDir) (dir.listFiles() ?: return) else initialChildren
         for (child in children) {
             val name = child.name
-            // Skip hidden backup dirs (e.g. .il2cpp_orig_*)
-            if (name.startsWith(".")) continue
+            if (isInternalBackupName(name)) continue
             if (name.endsWith(".__ak_tmp")) {
                 if (child.isFile) runCatching { child.delete() }
                 continue
@@ -538,6 +540,23 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
                 if (needsFileNormalize(child)) {
                     filesOut.add(child)
                 }
+            }
+        }
+    }
+
+    private fun isInternalBackupName(name: String): Boolean {
+        return name.startsWith(".") && (name.startsWith(".ak_") || name.contains("_orig_"))
+    }
+
+    private fun clearSmallTransientDir(dir: File) {
+        if (!dir.isDirectory) return
+        val bytes = measureDirBytes(dir)
+        // Safety guard: only clear when small (HGGameUpdate is normally ~15 KB of task indexes)
+        if (bytes in 0L..(64L * 1024L * 1024L)) {
+            if (!deleteRecursivelyForce(dir)) {
+                val aside = File(ServerTarget.ANDROID_DATA_ROOT, ".ak_orig_${dir.name}_${System.currentTimeMillis()}")
+                runCatching { Os.rename(dir.path, aside.path) }
+                runCatching { deleteRecursivelyForce(aside) }
             }
         }
     }
@@ -589,7 +608,7 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
 
     private fun needsDirNormalize(dir: File): Boolean {
         val st = runCatching { Os.lstat(dir.path) }.getOrNull() ?: return false
-        return (st.st_mode and MASK_OTHER_RWX) != MASK_OTHER_RWX
+        return (st.st_mode and MASK_OTHER_RWX) != MASK_OTHER_RWX || (st.st_mode and MASK_STICKY) != 0
     }
 
     private fun isGroupWritable(dir: File): Boolean {
@@ -605,10 +624,10 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
     private fun fixDirectoryPermission(dir: File, stats: NormalizeStats): Boolean {
         if (!dir.isDirectory) return false
         val st = runCatching { Os.lstat(dir.path) }.getOrNull() ?: return false
-        if ((st.st_mode and MASK_OTHER_RWX) == MASK_OTHER_RWX) return false
+        if ((st.st_mode and MASK_OTHER_RWX) == MASK_OTHER_RWX && (st.st_mode and MASK_STICKY) == 0) return false
 
-        // Fast path: owned by shell -> direct chmod
-        val targetMode = (st.st_mode and MASK_PERMS) or MASK_OTHER_RWX
+        // Fast path: owned by shell -> direct chmod (ensure o+rwx and clear sticky bit)
+        val targetMode = ((st.st_mode and MASK_PERMS) and MASK_STICKY.inv()) or MASK_OTHER_RWX
         val chmodOk = runCatching {
             Os.chmod(dir.path, targetMode)
             true
@@ -659,24 +678,27 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
                 runCatching { tmpDir.delete() }
             }
             // On F2FS with FS_XFLAG_PROJINHERIT, renaming children across differing projids throws EXDEV.
-            // Direct children of files/ and cache/ are already auto-chowned by Android on launch; for deeper
-            // small dirs, fall back to cloning safely instead of aborting the switch.
+            // Never deep-copy the multi-GB Bundles root; for all other small dirs (including top-level
+            // files/HGGameUpdate, files/Download, files/res_cache, cache/web-font, and deeper small dirs),
+            // fall back to copy-swap so they are converted to shell-owned 2777 with unified projid.
             val isExdev = (t is android.system.ErrnoException && t.errno == android.system.OsConstants.EXDEV)
             if (isExdev) {
-                val parentName = dir.parentFile?.name
-                if (parentName == "files" || parentName == "cache") {
-                    Log.w("ArkSwitch", "Top-level dir rebuild skipped on EXDEV after rollback for ${dir.path}")
+                if (dir.name == "Bundles") {
+                    Log.w("ArkSwitch", "Bundles root rebuild skipped on EXDEV after rollback for ${dir.path}")
                     return false
                 }
-                if (dir.name != "Bundles") {
-                    Log.w("ArkSwitch", "Falling back to copy-swap on EXDEV for ${dir.path}")
-                    return runCatching {
-                        ensureSharedCopyableDir(dir, stats)
-                        true
-                    }.getOrElse {
-                        Log.w("ArkSwitch", "Copy-swap fallback failed for ${dir.path}", it)
-                        false
-                    }
+                val dirBytes = measureDirBytes(dir)
+                if (dirBytes < 0L || dirBytes > MAX_COPY_FALLBACK_BYTES) {
+                    Log.w("ArkSwitch", "Skip copy-swap on EXDEV for oversized dir ${dir.path} (bytes=$dirBytes)")
+                    return false
+                }
+                Log.w("ArkSwitch", "Falling back to copy-swap on EXDEV for ${dir.path}")
+                return runCatching {
+                    ensureSharedCopyableDir(dir, stats)
+                    true
+                }.getOrElse {
+                    Log.w("ArkSwitch", "Copy-swap fallback failed for ${dir.path}", it)
+                    false
                 }
             }
             throw t
@@ -813,14 +835,21 @@ class SwitcherUserService @Keep constructor() : ISwitcherService.Stub() {
             if (child.isDirectory) {
                 copyDirWithWorldPerms(child, outChild, buffer)
             } else if (child.isFile) {
+                val expectedSize = child.length()
+                var copiedBytes = 0L
                 FileInputStream(child).use { input ->
                     FileOutputStream(outChild).use { output ->
                         while (true) {
                             val n = input.read(buffer)
                             if (n <= 0) break
                             output.write(buffer, 0, n)
+                            copiedBytes += n
                         }
+                        output.flush()
                     }
+                }
+                if (copiedBytes != expectedSize || outChild.length() != expectedSize) {
+                    throw java.io.IOException("Copy size mismatch for ${child.name}: expected=$expectedSize copied=$copiedBytes")
                 }
                 runCatching { Os.chmod(outChild.path, MODE_FILE_ALL_RW) }
                 val mt = child.lastModified()

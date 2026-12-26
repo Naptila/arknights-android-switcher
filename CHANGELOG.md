@@ -1,5 +1,13 @@
 # 更新日志
 
+## v1.0.2
+
+- 修复部分机型切换后热更新提示「更新资源时遭遇硬件异常，请确认重试」的问题：
+  - 恢复对 `files/Bundles` 根目录自身的权限放通（同 `projid` 下 O(1) 重建为 `2777`，跨 `projid` 遇 `EXDEV` 时自动安全回滚不拷贝）
+  - `files/` 与 `cache/` 下的其他顶层小目录（如 `HGGameUpdate`、`HGDownload`、`Download`、`res_cache`、`web-font`）遇 `EXDEV` 时改为自动安全拷贝重建，不再静默遗留旧权限
+  - 切换时自动清理小型 `files/HGGameUpdate` 跨服临时更新状态，并放通隐藏状态文件、清除目录粘滞位，避免跨端覆盖或删除旧资源触发 `EACCES`
+  - 拷贝降级路径增加单文件字节数完整性校验与 256 MB 体积保护上限
+
 ## v1.0.1
 
 - 完善跨端共享权限同步范围：自动递归放通 `files/` 下全部子目录与文件（含 `Bundles`、`BattleLog`、`res_cache` 等）以及 `cache/`（跳过 `UnityShaderCache`），兼容 F2FS `projid` 约束，避免新装设备或热更后跨端读写出现权限异常
